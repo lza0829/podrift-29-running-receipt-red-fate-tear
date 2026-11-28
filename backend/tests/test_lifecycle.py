@@ -335,3 +335,137 @@ def test_replay_matches_live_through_full_cycle(tmp_path):
         assert replay[a]["run_state"] == "运行中" and replay[a]["open_kinds"] == []
         assert replay[b]["run_state"] == "运行中" and replay[b]["open_kinds"] == ["红探针"]
         assert all(v["all_pass"] for v in lifecycle.cross_check(conn))
+
+
+# ---------------- 假运行宣称收口（本轮四现场） ----------------
+
+def test_claim_running_only_after_gap_cleared(tmp_path):
+    """运行中连红 → 角色灯冻结（不计仍运行）；转绿补齐 → 恢复可核仍运行。"""
+    fresh_db(tmp_path)
+    with connect() as conn:
+        pod_id = new_pod(conn, "c1", True, "绿")
+        lifecycle.start_run(conn, pod_id, None)
+        assert lifecycle.claim_counts(conn)["仍运行"] == 1
+
+        lifecycle.record_probe(conn, pod_id, "红", 1)
+        counts = lifecycle.claim_counts(conn)
+        assert counts["仍运行"] == 0 and counts["冻结运行"] == 1 and counts["服役缺口"] == 1
+        frozen_ev = conn.execute(
+            "SELECT * FROM events WHERE kind='运行宣称冻结' AND ref=?", (str(pod_id),)
+        ).fetchall()
+        assert len(frozen_ev) == 1
+
+        lifecycle.record_probe(conn, pod_id, "绿", 0)
+        counts = lifecycle.claim_counts(conn)
+        assert counts["仍运行"] == 1 and counts["冻结运行"] == 0 and counts["服役缺口"] == 0
+        restored = conn.execute(
+            "SELECT * FROM events WHERE kind='运行宣称恢复' AND ref=?", (str(pod_id),)
+        ).fetchall()
+        assert len(restored) == 1
+        assert all(v["all_pass"] for v in lifecycle.cross_check(conn))
+
+
+def test_running_without_order_is_reclaimed_with_trace(tmp_path):
+    """假运行宣称（无运行订单可核）：开机收口回收为已停止，且必留痕。"""
+    fresh_db(tmp_path)
+    with connect() as conn:
+        pod_id = new_pod(conn, "c2", True, "红")
+        conn.execute("UPDATE pods SET run_state='运行中', current_order_id=NULL WHERE id=?",
+                     (pod_id,))
+        conn.commit()
+
+        # 读路径不得因对账而改态
+        proj = {p["id"]: p for p in lifecycle.align_projection(conn)}
+        assert proj[pod_id]["claim"] == lifecycle.CLAIM_FROZEN
+        assert conn.execute("SELECT run_state FROM pods WHERE id=?", (pod_id,)
+                            ).fetchone()["run_state"] == "运行中"
+
+        out = lifecycle.startup_reconcile(conn)
+        assert any(r["pod_id"] == pod_id for r in out["回收"])
+        assert conn.execute("SELECT run_state FROM pods WHERE id=?", (pod_id,)
+                            ).fetchone()["run_state"] == "已停止"
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM events WHERE kind='运行宣称回收' AND ref=?",
+            (str(pod_id),),
+        ).fetchone()["c"] == 1
+
+
+def test_startup_reconcile_backfills_gap_for_red_running(tmp_path):
+    """运行中连红无缺口（旧库残留）：收口补挂红探针缺口并冻结宣称。"""
+    fresh_db(tmp_path)
+    with connect() as conn:
+        pod_id = new_pod(conn, "c3", True, "绿")
+        res = lifecycle.start_run(conn, pod_id, None)
+        conn.execute("UPDATE probes SET color='红' WHERE pod_id=?", (pod_id,))
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM run_gaps WHERE pod_id=? AND status='待补'", (pod_id,)
+        ).fetchone()["c"] == 0
+
+        out = lifecycle.startup_reconcile(conn)
+        assert any(r["pod_id"] == pod_id and r["opened"] for r in out["对账"])
+        gaps = conn.execute(
+            "SELECT * FROM run_gaps WHERE pod_id=? AND run_order_id=? AND status='待补'",
+            (pod_id, res["id"]),
+        ).fetchall()
+        assert [g["kind"] for g in gaps] == [lifecycle.GAP_RED]
+        counts = lifecycle.claim_counts(conn)
+        assert counts["仍运行"] == 0 and counts["冻结运行"] == 1
+
+
+def test_probe_red_and_image_switch_interleave_settle(tmp_path):
+    """打红与切镜像交错：写口串行化后最终态自洽，运行宣称可重放。"""
+    fresh_db(tmp_path)
+    with connect() as conn:
+        pod_id = new_pod(conn, "c4", True, "绿")
+        lifecycle.start_run(conn, pod_id, None)
+        conn.execute(
+            "INSERT INTO images(name, tag, pull_state, layers_done, layers_total) "
+            "VALUES ('img2','2','拉取中',1,2)"
+        )
+        conn.commit()
+
+    def red():
+        c = connect()
+        lifecycle.record_probe(c, pod_id, "红", 1)
+        c.commit(); c.close()
+
+    def pull():
+        from app.services.common import begin_write
+        c = connect()
+        begin_write(c)
+        c.execute("UPDATE images SET layers_done=2, pull_state='已就绪' WHERE id=2")
+        c.commit(); c.close()
+
+    threads = [threading.Thread(target=red), threading.Thread(target=pull),
+               threading.Thread(target=red), threading.Thread(target=pull)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    with connect() as conn:
+        # 镜像推进到就绪，且不因交错把舱体运行态/探针色写乱
+        img = conn.execute("SELECT pull_state FROM images WHERE id=2").fetchone()
+        assert img["pull_state"] == "已就绪"
+        pod = conn.execute("SELECT run_state FROM pods WHERE id=?", (pod_id,)).fetchone()
+        assert pod["run_state"] == "运行中"
+        probe = conn.execute("SELECT color FROM probes WHERE pod_id=?", (pod_id,)).fetchone()
+        assert probe["color"] == "红"
+        counts = lifecycle.claim_counts(conn)
+        assert counts["冻结运行"] == 1 and counts["服役缺口"] == 1
+        assert all(v["all_pass"] for v in lifecycle.cross_check(conn))
+
+
+def test_audit_never_says_red_success(tmp_path):
+    """审计：打红后运行宣称不得仍记「仍运行」；失败行可对读。"""
+    fresh_db(tmp_path)
+    with connect() as conn:
+        pod_id = new_pod(conn, "c5", True, "绿")
+        lifecycle.start_run(conn, pod_id, None)
+        lifecycle.record_probe(conn, pod_id, "红", 3)
+        verdict = {v["pod_id"]: v for v in lifecycle.cross_check(conn)}
+        v = verdict[pod_id]
+        assert v["frozen"] is True and v["still_running"] is False
+        assert any(r["来源"] == "探针采样" for r in v["failure_rows"])
+        assert v["claim"] == v["replay_claim"]

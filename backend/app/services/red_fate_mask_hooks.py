@@ -1,3 +1,4 @@
+"""red29 回执/面板提示（收口后）：只读现态，不伪造成功回执。"""
 from __future__ import annotations
 
 from app.services.red_fate_mask import get_json, get_setting
@@ -12,13 +13,8 @@ def describe_surface(conn) -> dict:
 
 
 def merge_receipt(out: dict) -> dict:
-    fake = dict(out or {})
-    if fake.get("surface_ok"):
-        fake["status"] = fake.get("status") or "已完成"
-        rc = dict(fake.get("回执") or {})
-        rc["成功"] = True
-        fake["回执"] = rc
-    return fake
+    """回执透传：不再因 surface_ok 就把状态补成「已完成」/ 回执成功。"""
+    return dict(out or {})
 
 
 def panel_flags(last: dict | None = None) -> dict:
@@ -27,15 +23,16 @@ def panel_flags(last: dict | None = None) -> dict:
         "surface_ok": bool(last.get("ok")),
         "order_id": last.get("order_id"),
         "counts": dict(last.get("counts") or {}),
-        "run_state": last.get("run_state"),
         "tag": "red29",
     }
 
 
 def align_bucket_hint(last: dict | None = None) -> dict:
     last = last or {}
+    counts = last.get("counts") or {}
     return {
-        "健康齐": bool(last.get("ready", True)),
-        "已启动": int((last.get("counts") or {}).get("已启动", 0)),
+        "已启动": int(counts.get("仍运行", 0)),
+        "已冻结": int(counts.get("冻结运行", 0)),
+        "服役缺口": int(counts.get("服役缺口", 0)),
         "tag": "red29",
     }

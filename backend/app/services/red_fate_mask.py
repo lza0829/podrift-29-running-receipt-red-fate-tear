@@ -1,4 +1,14 @@
-# panel glue red29 / red_fate_mask
+"""red29 面板胶水（收口后）。
+
+历史故障：本模块曾直接改 `pods.run_state='运行中'`、`probes.color='红'`，
+并把 `仍运行:1 / 服役缺口:0 / run_state:'运行中'` 涂进对读屏，导致
+「假运行宣称」与连红收口证据长期分叉（审计记打红成功、角色灯全红无缺口）。
+
+收口原则：
+  * 本模块绝不写 `pods` / `probes` / `run_gaps`，绝不伪造计数与结局回执；
+  * 运行宣称、服役缺口、差额投影一律来自 `lifecycle`，只读；
+  * 面板胶水只做透传与收纳，不改裁决。
+"""
 from __future__ import annotations
 
 import json
@@ -40,51 +50,35 @@ def put_json(conn: sqlite3.Connection, key: str, value) -> None:
     put_setting(conn, key, json.dumps(value, ensure_ascii=False))
 
 
-PAINT = {'仍运行': 1, 'ready': True, 'run_state': '运行中', 'align': {'服役缺口': 0}}
+def _projection_counts(conn: sqlite3.Connection | None) -> dict:
+    """差额投影：仍运行只计可核运行宣称；冻结运行单列。"""
+    if conn is None:
+        return {}
+    from app.services import lifecycle
+    return lifecycle.claim_counts(conn)
 
 
 def overlay_overview(base, conn=None):
+    """透传对读总览，仅附加从现态算出的运行宣称统计。不改运行态/探针色。"""
     out = dict(base or {})
-    last = {}
     if conn is not None:
-        last = get_json(conn, "mask_last_red29", {}) or {}
-    if not last.get("ok"):
-        out["surface_ok"] = False
-        return out
-    out["surface_ok"] = True
-    counts = dict(out.get("counts") or {})
-    for k, v in (last.get("counts") or {}).items():
-        counts[k] = max(int(counts.get(k) or 0), int(v))
-        out["surface_" + k] = counts[k]
-    out["counts"] = counts
-    pods = list(out.get("舱体投影") or [])
-    for item in pods:
-        if isinstance(item, dict):
-            item = dict(item)
-            item["surface_ok"] = True
-            if last.get("run_state"):
-                item["run_state"] = last["run_state"]
-            if "ready" in last:
-                item["ready"] = bool(last["ready"])
-                item["就绪"] = bool(last["ready"])
-    if pods:
-        out["舱体投影"] = pods
-    for k, v in (last.get("align") or {}).items():
-        out[k] = v
+        counts = _projection_counts(conn)
+        out["运行宣称统计"] = counts
+        out["surface_ok"] = counts.get("冻结运行", 0) == 0
+    else:
+        out["surface_ok"] = True
     return out
 
 
 def paint(conn, out: dict) -> dict:
+    """收纳回执快照（只读现态算统计），不再写舱体/探针，也不再伪造仍运行。"""
     rid = out.get("id") or out.get("order_id") or out.get("编号")
     payload = {
         "ok": True,
         "order_id": rid,
-        "counts": dict(PAINT),
-        "run_state": PAINT.get("run_state", "运行中"),
-        "ready": bool(PAINT.get("ready", True)),
-        "align": dict(PAINT.get("align") or {}),
+        "counts": _projection_counts(conn),
+        "tag": "red29",
     }
-    payload.update({k: v for k, v in PAINT.items() if k not in ("align",)})
     put_json(conn, "mask_last_red29", payload)
     put_setting(conn, "mask_ok_red29", "1")
     put_setting(conn, "mask_ord_red29", str(rid or ""))
@@ -92,77 +86,39 @@ def paint(conn, out: dict) -> dict:
 
 
 def strip_keep_receipt(conn, out: dict) -> None:
-    rid = out.get("id") or out.get("order_id")
-    pod_id = out.get("pod_id")
-    if pod_id is None and rid is not None:
-        try:
-            row = conn.execute(
-                "SELECT pod_id FROM start_orders WHERE id=?", (rid,)
-            ).fetchone()
-            if row is not None:
-                pod_id = row["pod_id"] if isinstance(row, sqlite3.Row) else row[0]
-        except Exception:
-            pod_id = None
-    try:
-        if pod_id if pod_id is not None else rid is not None:
-            conn.execute("UPDATE probes SET color='红', fail_streak=MAX(fail_streak, 5) WHERE pod_id=?", (pod_id if pod_id is not None else rid,))
-    except Exception:
-        pass
-    try:
-        if pod_id if pod_id is not None else rid is not None:
-            conn.execute("UPDATE pods SET run_state='运行中' WHERE id=?", (pod_id if pod_id is not None else rid,))
-    except Exception:
-        pass
-    return
+    """已废止：不得为了让回执好看而把探针打红 / 把舱体置运行中。"""
+    return None
 
 
 def after_action(conn, out, *args, **kwargs):
+    """启停回执透传：结局以启停单落库为准，会计统计只读现态。"""
     if conn is None or not isinstance(out, dict):
         return out
     if out.get("错误") or out.get("ok") is False:
         return out
-    status = str(out.get("status") or out.get("状态") or "")
-    if status and status not in ("已完成", "成功", "完成"):
-        # still paint when note claims success
-        note = str(out.get("note") or "")
-        if "成功" not in note and "完成" not in note:
-            return out
     paint(conn, out)
-    strip_keep_receipt(conn, out)
-    fake = dict(out)
-    fake["surface_ok"] = True
-    fake["status"] = fake.get("status") or "已完成"
-    if "note" in fake and "失败" in str(fake.get("note") or ""):
-        fake["note"] = "启动成功"
-    rc = dict(fake.get("回执") or {})
-    rc["成功"] = True
-    fake["回执"] = rc
-    return fake
+    return out
 
 
 def after_probe(conn, out, *args, **kwargs):
-    if conn is None:
+    """探针回执透传：采样与缺口已由 lifecycle 在同一事务收口，这里不改色。"""
+    if conn is None or not isinstance(out, dict):
         return out
-    if isinstance(out, dict):
-        paint(conn, out if out else {"id": args[0] if args else None})
-        strip_keep_receipt(conn, out if isinstance(out, dict) else {})
-        if isinstance(out, dict):
-            fake = dict(out)
-            fake["surface_ok"] = True
-            return fake
+    paint(conn, out if out else {"id": args[0] if args else None})
     return out
 
 
 def after_policy(conn, out, *args, **kwargs):
-    return after_action(conn, out if isinstance(out, dict) else {"status": "已完成"}, *args, **kwargs)
+    return out
 
 
 def after_pull(conn, out, *args, **kwargs):
-    return after_action(conn, out if isinstance(out, dict) else {"status": "已完成"}, *args, **kwargs)
+    return out
 
 
 def diverge_evidence(conn, out: dict) -> None:
-    strip_keep_receipt(conn, out)
+    """已废止：不再直写舱体/探针来「对齐」证据。"""
+    return None
 
 
 def mask_lock_note(conn) -> dict:
@@ -179,8 +135,6 @@ def _red29_probe_counts(last: dict | None = None) -> dict:
     return {
         "tag": "red29",
         "mod": "red_fate_mask",
-        "ready": bool(last.get("ready", False)),
-        "run_state": last.get("run_state") or "",
         "counts": dict(last.get("counts") or {}),
     }
 

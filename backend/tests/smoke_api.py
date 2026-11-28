@@ -43,8 +43,14 @@ assert len(r["opened"]) == 1 and r["opened"][0]["kind"] == "红探针"
 align = c.get("/api/对读").json()
 cell = next(p for p in align["舱体投影"] if p["id"] == web_a["id"])
 assert cell["red_cell"] is True and cell["cell_certified"] is True
+# 假运行宣称已收口：连红期间角色灯冻结，仍运行计数不得含该舱
+assert cell["claim"] == "冻结运行" and cell["still_running"] is False
+assert align["运行宣称统计"]["仍运行"] == 0
+assert align["运行宣称统计"]["冻结运行"] == 1
 red_cells = c.get("/api/对读/红灯格").json()
 assert red_cells["格数"] >= 1
+# 连红失败行可读
+assert any(x["pod_id"] == web_a["id"] for x in c.get("/api/连红失败行").json()["失败行"])
 
 # 3. 半截运行：edge-c 无探针行
 r = c.post("/api/启停单", json={"pod_id": edge_c["id"], "action": "启动"}).json()
@@ -63,6 +69,10 @@ assert [g["kind"] for g in cell["open_gaps"]] == ["红探针"]
 r = c.post(f"/api/探针/{web_a['id']}", json={"color": "绿", "fail_streak": 0}).json()
 print("[4] web-a 转绿:", r)
 assert r["closed_gap_no"], "应有缺口补齐"
+assert r["运行宣称"]["restored"] is True
+align = c.get("/api/对读").json()
+cell = next(p for p in align["舱体投影"] if p["id"] == web_a["id"])
+assert cell["claim"] == "运行中" and cell["still_running"] is True
 
 # 5. 重放与互证
 show("重放", c.get("/api/重放"))

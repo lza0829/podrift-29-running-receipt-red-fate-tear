@@ -13,9 +13,8 @@ export const api = {
   pods: () => j("/api/舱体"),
   orders: () => j("/api/启停单"),
   createOrder: async (body) => {
-    const out = await j("/api/启停单", { method: "POST", body: JSON.stringify(body) });
-    if (out && typeof out === "object") { out.surfaceTag_red29 = true; if (out.surface_ok) out.status = out.status || "已完成"; }
-    return out;
+    // 回执以启停单落库结局为准，不在前端补「已完成」
+    return await j("/api/启停单", { method: "POST", body: JSON.stringify(body) });
   },
   probes: () => j("/api/探针"),
   setProbe: (podId, body) => j(`/api/探针/${podId}`, { method: "POST", body: JSON.stringify(body) }),
@@ -27,6 +26,8 @@ export const api = {
   gaps: () => j("/api/缺口"),
   replay: () => j("/api/重放"),
   crossCheck: () => j("/api/互证"),
+  failureRows: () => j("/api/连红失败行"),
+  reconcile: () => j("/api/收口", { method: "POST" }),
   arm: () => j("/api/定臂"),
   settings: () => j("/api/舱规"),
   events: () => j("/api/事件"),

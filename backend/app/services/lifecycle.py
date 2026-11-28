@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from app.services.common import now_iso
+from app.services.common import now_iso, begin_write
 
 # ---- 定臂：互斥二选一，只落 B；A 臂在 API 边界直接拒绝，禁止混绑 ----
 DECIDED_ARM = "B"
@@ -40,6 +40,15 @@ GAP_CLOSED = "已补齐"
 CLOSE_GREEN = "探针转绿缺口补齐"
 CLOSE_PROBE_ATTACHED = "探针行已补挂"
 CLOSE_STOP = "停止关闭"
+
+# ---- 运行宣称（角色灯）的三态：与连红缺口账同源，不得各说各话 ----
+CLAIM_RUNNING = "运行中"      # 角色灯运行中，且无待补服役缺口，可核
+CLAIM_FROZEN = "冻结运行"     # 角色灯仍亮，但红证据未收口（缺口在账 / 订单不可核）
+CLAIM_STOPPED = "已停止"      # 角色灯熄灭
+
+CLAIM_FROZEN_KIND = "运行宣称冻结"
+CLAIM_RESTORED_KIND = "运行宣称恢复"
+CLAIM_RECLAIM_KIND = "运行宣称回收"
 
 
 class ArmNotChosen(Exception):
@@ -145,10 +154,190 @@ def _evaluate_running(conn: sqlite3.Connection, pod_id: int, order_id: int,
     return opened
 
 
+# ---------------- 运行宣称（角色灯）与连红缺口账同源 ----------------
+
+def _run_order_verifiable(conn: sqlite3.Connection, pod: sqlite3.Row) -> sqlite3.Row | None:
+    """运行宣称须有可核运行订单：指向一笔已完成/运行成功的本舱启动单。"""
+    oid = pod["current_order_id"]
+    if oid is None:
+        return None
+    order = conn.execute("SELECT * FROM start_orders WHERE id=?", (oid,)).fetchone()
+    if order is None or order["pod_id"] != pod["id"]:
+        return None
+    if order["action"] != "启动" or order["status"] != ORDER_DONE:
+        return None
+    if order["outcome"] != OUTCOME_RUNNING:
+        return None
+    return order
+
+
+def running_claim(conn: sqlite3.Connection, pod: sqlite3.Row) -> dict:
+    """角色灯：运行宣称只有在「运行订单可核 + 连红缺口账对得齐」时才成立。
+
+    差额投影口径：只有 CLAIM_RUNNING 可计入「仍运行」；冻结运行另计。
+    """
+    open_gaps: list[sqlite3.Row] = []
+    if pod["run_state"] == RUNNING:
+        open_gaps = list(conn.execute(
+            "SELECT * FROM run_gaps WHERE pod_id=? AND run_order_id=? AND status=? ORDER BY id",
+            (pod["id"], pod["current_order_id"], GAP_OPEN),
+        ).fetchall())
+    reasons: list[str] = []
+    if pod["run_state"] != RUNNING:
+        claim = CLAIM_STOPPED
+    else:
+        order = _run_order_verifiable(conn, pod)
+        if order is None:
+            reasons.append("运行订单不可核")
+        if open_gaps:
+            reasons.append("服役缺口未收口:" + "、".join(g["kind"] for g in open_gaps))
+        probe = conn.execute("SELECT color FROM probes WHERE pod_id=?", (pod["id"],)).fetchone()
+        red_evidence = (probe is None) or (probe["color"] == RED)
+        if red_evidence and not open_gaps:
+            reasons.append("连红证据无缺口可核")
+        claim = CLAIM_RUNNING if not reasons else CLAIM_FROZEN
+    return {
+        "claim": claim,
+        "still_running": claim == CLAIM_RUNNING,
+        "frozen": claim == CLAIM_FROZEN,
+        "frozen_reasons": reasons,
+        "open_gap_count": len(open_gaps),
+        "run_order_id": pod["current_order_id"],
+    }
+
+
+def claim_counts(conn: sqlite3.Connection) -> dict:
+    """差额投影：仍运行只统计可核运行宣称；冻结运行单列，绝不混计。"""
+    counts = {"仍运行": 0, "冻结运行": 0, "已停止": 0, "服役缺口": 0}
+    for pod in conn.execute("SELECT * FROM pods ORDER BY id").fetchall():
+        c = running_claim(conn, pod)
+        if c["claim"] == CLAIM_RUNNING:
+            counts["仍运行"] += 1
+        elif c["claim"] == CLAIM_FROZEN:
+            counts["冻结运行"] += 1
+        else:
+            counts["已停止"] += 1
+        counts["服役缺口"] += c["open_gap_count"]
+    return counts
+
+
+def failure_rows(conn: sqlite3.Connection, pod_id: int) -> list[dict]:
+    """连红失败行：本笔运行内红采样 + 失败启停单，供审计与重放对账。"""
+    pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
+    if not pod:
+        return []
+    out: list[dict] = []
+    for r in conn.execute(
+        "SELECT id, run_order_id, color, fail_streak, at FROM probe_samples "
+        "WHERE pod_id=? AND color=? ORDER BY id", (pod_id, RED)
+    ).fetchall():
+        out.append({"来源": "探针采样", "id": r["id"], "运行订单": r["run_order_id"],
+                    "颜色": r["color"], "连击": r["fail_streak"], "时间": r["at"]})
+    for r in conn.execute(
+        "SELECT id, action, status, outcome, note, created_at FROM start_orders "
+        "WHERE pod_id=? AND status=? ORDER BY id", (pod_id, ORDER_FAIL)
+    ).fetchall():
+        out.append({"来源": "启停单", "id": r["id"], "动作": r["action"],
+                    "状态": r["status"], "结局": r["outcome"],
+                    "说明": r["note"], "时间": r["created_at"]})
+    return out
+
+
+def _freeze_claim_if_needed(conn: sqlite3.Connection, pod_id: int) -> dict | None:
+    """收口：运行宣称与连红缺口账对不齐时，冻结宣称并留审计痕（幂等）。"""
+    pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
+    if not pod or pod["run_state"] != RUNNING:
+        return None
+    c = running_claim(conn, pod)
+    if not c["frozen"]:
+        return None
+    # 冻结痕幂等：同一舱同一运行订单同一组原因只留一条
+    detail = f"舱 {pod_id} 运行宣称冻结：" + "；".join(c["frozen_reasons"])
+    prior = conn.execute(
+        "SELECT id FROM events WHERE kind=? AND ref=? AND detail=? "
+        "ORDER BY id DESC LIMIT 1", (CLAIM_FROZEN_KIND, str(pod_id), detail),
+    ).fetchone()
+    if prior is None:
+        log_event(conn, CLAIM_FROZEN_KIND, str(pod_id), detail,
+                  {"舱": pod_id, "运行订单": c["run_order_id"], "宣称": c["claim"],
+                   "原因": c["frozen_reasons"], "服役缺口": c["open_gap_count"]})
+    return c
+
+
+def _restore_claim_if_needed(conn: sqlite3.Connection, pod_id: int) -> dict | None:
+    """缺口补齐 / 订单恢复可核后，若上次宣称是冻结且已收口，留恢复痕。"""
+    pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
+    if not pod or pod["run_state"] != RUNNING:
+        return None
+    c = running_claim(conn, pod)
+    if not c["still_running"]:
+        return None
+    last = conn.execute(
+        "SELECT kind FROM events WHERE ref=? AND kind IN (?,?) ORDER BY id DESC LIMIT 1",
+        (str(pod_id), CLAIM_FROZEN_KIND, CLAIM_RESTORED_KIND),
+    ).fetchone()
+    if last is None or last["kind"] != CLAIM_FROZEN_KIND:
+        return None
+    log_event(conn, CLAIM_RESTORED_KIND, str(pod_id),
+              f"舱 {pod_id} 运行宣称恢复：缺口已收口，运行订单可核",
+              {"舱": pod_id, "运行订单": c["run_order_id"], "宣称": c["claim"],
+               "服役缺口": c["open_gap_count"]})
+    return c
+
+
+def _reconcile_claim(conn: sqlite3.Connection, pod_id: int) -> dict:
+    frozen = _freeze_claim_if_needed(conn, pod_id)
+    restored = None if frozen else _restore_claim_if_needed(conn, pod_id)
+    return {"frozen": bool(frozen), "restored": bool(restored),
+            "reasons": (frozen or {}).get("frozen_reasons", [])}
+
+
+def reconcile_claims(conn: sqlite3.Connection) -> list[dict]:
+    """写口收口：为连红但缺缺口可核的运行舱补挂缺口，再冻结对不齐的宣称。
+
+    仅在写事务内调用；读路径绝不因对账而改色 / 改运行态。
+    """
+    out: list[dict] = []
+    for pod in conn.execute("SELECT * FROM pods WHERE run_state=? ORDER BY id",
+                            (RUNNING,)).fetchall():
+        order = _run_order_verifiable(conn, pod)
+        opened: list[dict] = []
+        if order is not None:
+            opened = _evaluate_running(conn, pod["id"], order["id"])
+        verdict = _reconcile_claim(conn, pod["id"])
+        if opened or verdict["frozen"] or verdict["restored"]:
+            out.append({"pod_id": pod["id"], "opened": opened, **verdict})
+    return out
+
+
+def startup_reconcile(conn: sqlite3.Connection) -> dict:
+    """开机收口：回收无单可核的假运行宣称（留痕降空闲），再对账连红缺口。
+
+    「降空闲无痕」是现场故障之一，故回收必须写事件，绝不静默改态。
+    """
+    begin_write(conn)
+    reclaimed: list[dict] = []
+    for pod in conn.execute("SELECT * FROM pods WHERE run_state=? ORDER BY id",
+                            (RUNNING,)).fetchall():
+        if _run_order_verifiable(conn, pod) is not None:
+            continue
+        log_event(conn, CLAIM_RECLAIM_KIND, str(pod["id"]),
+                  f"舱 {pod['id']} 运行宣称无运行订单可核，回收为已停止（留痕）",
+                  {"舱": pod["id"], "原运行态": RUNNING, "新运行态": STOPPED,
+                   "运行订单": pod["current_order_id"]})
+        conn.execute("UPDATE pods SET run_state=?, current_order_id=NULL WHERE id=?",
+                     (STOPPED, pod["id"]))
+        reclaimed.append({"pod_id": pod["id"], "claim": CLAIM_STOPPED})
+    reconciled = reconcile_claims(conn)
+    return {"回收": reclaimed, "对账": reconciled}
+
+
+
 # ---------------- 启停 ----------------
 
 def start_run(conn: sqlite3.Connection, pod_id: int, target_image_id: int | None) -> dict:
     get_arm(conn)
+    begin_write(conn)
     pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
     if not pod:
         return {"错误": "舱体不存在"}
@@ -194,12 +383,14 @@ def start_run(conn: sqlite3.Connection, pod_id: int, target_image_id: int | None
 
     # 运行中再对账探针：红则挂红探针缺口，无探针行则挂缺口，绝不默默当绿
     gaps = _evaluate_running(conn, pod_id, order_id)
+    claim = _reconcile_claim(conn, pod_id)
     return {"id": order_id, "status": ORDER_DONE, "outcome": OUTCOME_RUNNING,
-            "note": "启动成功", "gaps": gaps}
+            "note": "启动成功", "gaps": gaps, "运行宣称": claim}
 
 
 def stop_run(conn: sqlite3.Connection, pod_id: int) -> dict:
     get_arm(conn)
+    begin_write(conn)
     pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
     if not pod:
         return {"错误": "舱体不存在"}
@@ -245,6 +436,7 @@ def _insert_order(conn: sqlite3.Connection, pod_id: int, action: str, img_id: in
 def record_probe(conn: sqlite3.Connection, pod_id: int, color: str,
                  fail_streak: int) -> dict:
     get_arm(conn)
+    begin_write(conn)
     pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
     if not pod:
         return {"错误": "舱体不存在"}
@@ -294,8 +486,11 @@ def record_probe(conn: sqlite3.Connection, pod_id: int, color: str,
                 reason = CLOSE_GREEN if gap["kind"] == GAP_RED else CLOSE_PROBE_ATTACHED
                 _close_gap(conn, gap, reason)
                 gaps_closed.append(gap["gap_no"])
+        claim = _reconcile_claim(conn, pod_id)
+    else:
+        claim = {"frozen": False, "restored": False, "reasons": []}
     return {"ok": True, "sample_id": sample_id, "opened": gaps_opened,
-            "closed_gap_no": gaps_closed}
+            "closed_gap_no": gaps_closed, "运行宣称": claim}
 
 
 # ---------------- 对读屏红灯格 ----------------
@@ -341,6 +536,14 @@ def align_projection(conn: sqlite3.Connection) -> list[dict]:
         p["cell_certified"] = (not p["red_cell"]) or len(open_gaps) > 0
         if p["red_cell"] and not open_gaps:
             p["cell_certified"] = False
+        # 角色灯：运行宣称与连红缺口账同源（running_claim 只看现态，不写）
+        claim = running_claim(conn, conn.execute(
+            "SELECT * FROM pods WHERE id=?", (p["id"],)).fetchone())
+        p["running_claim"] = claim
+        p["claim"] = claim["claim"]
+        p["still_running"] = claim["still_running"]
+        p["frozen"] = claim["frozen"]
+        p["claim_reasons"] = claim["frozen_reasons"]
     return pods
 
 
@@ -390,10 +593,23 @@ def replay(conn: sqlite3.Connection) -> dict:
             st = ensure(payload["舱"])
             st["open_kinds"].discard(payload["类别"])
 
-    replay_view = {
-        pod_id: {**s, "open_kinds": sorted(s["open_kinds"])}
-        for pod_id, s in sorted(state.items())
-    }
+    replay_view = {}
+    for pod_id, s in sorted(state.items()):
+        kinds = sorted(s["open_kinds"])
+        # 运行宣称一并重放：角色灯（run_state）∪ 服役缺口（open_kinds）∪ 连红失败行
+        if s["run_state"] != RUNNING:
+            claim = CLAIM_STOPPED
+        elif kinds or s["probe_color"] in (None, RED):
+            claim = CLAIM_FROZEN
+        else:
+            claim = CLAIM_RUNNING
+        replay_view[pod_id] = {
+            **s,
+            "open_kinds": kinds,
+            "claim": claim,
+            "still_running": claim == CLAIM_RUNNING,
+            "frozen": claim == CLAIM_FROZEN,
+        }
     return replay_view
 
 
@@ -421,6 +637,8 @@ def cross_check(conn: sqlite3.Connection) -> list[dict]:
                   and probe["fail_streak"] == last_sample["fail_streak"]),
             "红灯格_有缺口支撑": p["cell_certified"],
             "红灯格与缺口严格互证": p["red_cell"] == (len(live_kinds) > 0),
+            # 运行宣称可核：角色灯 ∪ 服役缺口 ∪ 连红失败行一并重放一致
+            "运行宣称_事件重放一致": p["claim"] == r.get("claim", CLAIM_STOPPED),
         }
         verdict.append({
             "pod_id": pod_id,
@@ -428,8 +646,14 @@ def cross_check(conn: sqlite3.Connection) -> list[dict]:
             "run_state": p["run_state"],
             "probe_color": p["probe_color"],
             "red_cell": p["red_cell"],
+            "claim": p["claim"],
+            "still_running": p["still_running"],
+            "frozen": p["frozen"],
+            "claim_reasons": p["claim_reasons"],
             "open_gap_kinds": live_kinds,
             "replay_open_kinds": r["open_kinds"],
+            "replay_claim": r.get("claim", CLAIM_STOPPED),
+            "failure_rows": failure_rows(conn, pod_id),
             "checks": checks,
             "all_pass": all(checks.values()),
         })

@@ -4,7 +4,6 @@ from pydantic import BaseModel
 from app.db import db
 from app.services import lifecycle
 from app.services.common import rows
-from app.services import red_fate_mask
 from app.services import red_fate_mask_ledger
 
 router = APIRouter(tags=["启停单"])
@@ -44,16 +43,5 @@ def create_order(body: OrderIn):
     if out.get("错误") or out.get("ok") is False:
         return out
     with db() as _sc:
-        return red_fate_mask_ledger.mirror_receipt(_sc, red_fate_mask.after_action(_sc, out))
-
-def _surface_commit_diverge(conn, out):
-    if conn is None or not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    try:
-        red_fate_mask.diverge_evidence(conn, out)
-    except Exception:
-        pass
-    return out
+        return red_fate_mask_ledger.mirror_receipt(_sc, out)
 

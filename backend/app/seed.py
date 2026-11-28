@@ -8,6 +8,10 @@ def seed_if_empty() -> None:
     init_schema(conn)
     n = conn.execute("SELECT COUNT(*) AS c FROM pods").fetchone()["c"]
     if n:
+        # 既有库也要收口：回收无单可核的假运行宣称、补挂连红缺口（留痕）
+        from app.services import lifecycle
+        lifecycle.startup_reconcile(conn)
+        conn.commit()
         conn.close()
         return
     ts = now_iso()

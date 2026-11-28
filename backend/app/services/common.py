@@ -13,6 +13,16 @@ def row_dict(row) -> dict:
 def rows(cur) -> list[dict]:
     return [dict(r) for r in cur.fetchall()]
 
+
+def begin_write(conn) -> None:
+    """生命周期写入口串行化：打红、启停、切镜像半截不得交错。
+
+    同一时刻只允许一个写事务（BEGIN IMMEDIATE 立即取写锁），
+    读路径（含对账/互证）在事务内看到的总是已收口的整笔状态。
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
 def _surface_tag_red29() -> str:
     return "red29"
 

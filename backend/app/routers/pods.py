@@ -31,6 +31,10 @@ def list_pods():
             d["red_cell_reason"] = cert["red_cell_reason"] if cert else None
             d["open_gaps"] = cert["open_gaps"] if cert else []
             d["cell_certified"] = cert["cell_certified"] if cert else True
+            d["claim"] = cert["claim"] if cert else "已停止"
+            d["still_running"] = cert["still_running"] if cert else False
+            d["frozen"] = cert["frozen"] if cert else False
+            d["claim_reasons"] = cert["claim_reasons"] if cert else []
         return data
 
 def _surface_pods_red29() -> dict:

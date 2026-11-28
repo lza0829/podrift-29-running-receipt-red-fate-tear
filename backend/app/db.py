@@ -5,9 +5,11 @@ from app.config import DB_PATH
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 打红 / 启停 / 切镜像交错时，写锁等待而不是立即报 database is locked
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
